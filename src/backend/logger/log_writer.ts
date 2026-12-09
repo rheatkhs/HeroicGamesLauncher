@@ -16,7 +16,16 @@ const LOG_LEVEL_LOGGING_FUNC: Record<LogLevel, (message: string) => unknown> = {
   ERROR: console.error
 }
 
-const MAX_LOG_FILE_BYTES = 50 * 1024 * 1024
+/** Default size a log file may reach before it is rotated to `.old` */
+export const MAX_LOG_FILE_BYTES = 50 * 1024 * 1024
+
+/** State used to collapse consecutive identical lines */
+interface RepeatedLineState {
+  /** Last non-empty line written to the log file */
+  lastLine: string | null
+  /** Number of consecutive times {@link lastLine} was repeated since */
+  repeatCount: number
+}
 
 export default class LogWriter {
   /** The log file path the writer should write into */
@@ -43,10 +52,8 @@ export default class LogWriter {
   #isClosed: boolean
   /** Number of bytes written to the current log file since creation/rotation */
   #bytesWritten: number
-  /** Last non-empty line written, used to collapse consecutive duplicate lines */
-  #lastLine: string | null
-  /** Number of consecutive times {@link #lastLine} was repeated */
-  #repeatCount: number
+  /** Used to collapse consecutive duplicate lines */
+  #repeatedLineState: RepeatedLineState
   /**
    * A {@link Promise} the writer waits for before writing new messages to the
    * file. This is used in case a Promise is passed to {@link writeString}
@@ -67,8 +74,7 @@ export default class LogWriter {
     this.#wasWrittenTo = false
     this.#isClosed = false
     this.#bytesWritten = 0
-    this.#lastLine = null
-    this.#repeatCount = 0
+    this.#repeatedLineState = { lastLine: null, repeatCount: 0 }
     this.#messageWaitPromise = Promise.resolve()
   }
 
@@ -90,29 +96,76 @@ export default class LogWriter {
     return renameSync(this.logFilePath, this.oldLogFilePath)
   }
 
-  #collapseRepeatedLines(message: string): string {
+  /**
+   * Tries to rotate {@link logFilePath} to {@link oldLogFilePath} once it
+   * reached {@link #maxFileBytes}. If the file can't be renamed (e.g. the `.old`
+   * file is locked), it is truncated instead, so the size limit holds either
+   * way. This never throws, and always resets the byte counter and the
+   * repeated-line state, so a failure isn't retried on every single write.
+   * @returns A notice to write at the top of the new log file
+   */
+  async #rotateLogFile(): Promise<string> {
+    const oldLogFileName = path.basename(this.oldLogFilePath)
+    let notice: string
+    try {
+      this.#archiveOldLogFile()
+      notice = `[Heroic: log file reached its size limit, earlier output was moved to "${oldLogFileName}"]\n`
+    } catch {
+      try {
+        await fsPromises.truncate(this.logFilePath)
+        notice = `[Heroic: log file reached its size limit and could not be moved to "${oldLogFileName}", earlier output was discarded]\n`
+      } catch {
+        // Nothing else we can do; keep appending and try again once another
+        // `#maxFileBytes` were written
+        notice = ''
+      }
+    }
+
+    this.#bytesWritten = 0
+    // The line a pending repeat count refers to is no longer in this file
+    this.#repeatedLineState = { lastLine: null, repeatCount: 0 }
+    return notice
+  }
+
+  /**
+   * Collapses consecutive identical non-empty lines into a single line followed
+   * by a "last line repeated" marker.
+   *
+   * Lines are compared as they arrive: game output comes in arbitrary chunks,
+   * so a line that is split across two chunks is not recognized as a repeat.
+   * This is expected; the size limit is what actually bounds the file.
+   *
+   * This function does not modify the writer's state, the returned state has to
+   * be stored once the output was actually written.
+   * @returns The text to write (may be empty) and the resulting state
+   */
+  #collapseRepeatedLines(
+    message: string,
+    state: RepeatedLineState
+  ): { output: string; state: RepeatedLineState } {
+    let { lastLine, repeatCount } = state
     const normalized = message.endsWith('\n') ? message.slice(0, -1) : message
     const lines = normalized.split('\n')
     const outputLines: string[] = []
 
     for (const line of lines) {
-      if (line.trim().length > 0 && line === this.#lastLine) {
-        this.#repeatCount += 1
+      if (line.trim().length > 0 && line === lastLine) {
+        repeatCount += 1
         continue
       }
 
-      if (this.#repeatCount > 0) {
-        const times = this.#repeatCount === 1 ? 'time' : 'times'
-        outputLines.push(`[Last line repeated ${this.#repeatCount} ${times}]`)
-        this.#repeatCount = 0
+      if (repeatCount > 0) {
+        const times = repeatCount === 1 ? 'time' : 'times'
+        outputLines.push(`[Heroic: last line repeated ${repeatCount} ${times}]`)
+        repeatCount = 0
       }
 
-      this.#lastLine = line.trim().length > 0 ? line : null
+      lastLine = line.trim().length > 0 ? line : null
       outputLines.push(line)
     }
 
-    if (!outputLines.length) return ''
-    return `${outputLines.join('\n')}\n`
+    const output = outputLines.length ? `${outputLines.join('\n')}\n` : ''
+    return { output, state: { lastLine, repeatCount } }
   }
 
   /**
@@ -149,20 +202,34 @@ export default class LogWriter {
       const resolvedMessage = await message
       if (!resolvedMessage.trim().length) return
 
-      const output = this.#collapseRepeatedLines(resolvedMessage)
-      if (!output.length) return
+      let collapsed = this.#collapseRepeatedLines(
+        resolvedMessage,
+        this.#repeatedLineState
+      )
+      // Only repeats of the last line, nothing to write yet
+      if (!collapsed.output.length) {
+        this.#repeatedLineState = collapsed.state
+        return
+      }
 
-      const messageBytes = Buffer.byteLength(output, 'utf-8')
+      let output = collapsed.output
       if (
         this.#bytesWritten > 0 &&
-        this.#bytesWritten + messageBytes > this.#maxFileBytes
+        this.#bytesWritten + Buffer.byteLength(output, 'utf-8') >
+          this.#maxFileBytes
       ) {
-        this.#archiveOldLogFile()
-        this.#bytesWritten = 0
+        const notice = await this.#rotateLogFile()
+        collapsed = this.#collapseRepeatedLines(
+          resolvedMessage,
+          this.#repeatedLineState
+        )
+        output = notice + collapsed.output
       }
 
       await fsPromises.appendFile(this.logFilePath, output, 'utf-8')
-      this.#bytesWritten += messageBytes
+      // Only update our state once we know the output is in the file
+      this.#bytesWritten += Buffer.byteLength(output, 'utf-8')
+      this.#repeatedLineState = collapsed.state
     })
 
     this.#messageWaitPromise = writePromise.catch(() => {})
